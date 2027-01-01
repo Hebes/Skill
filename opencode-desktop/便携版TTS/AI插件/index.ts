@@ -21,12 +21,12 @@ import { Plugin } from "@opencode/plugin"
 
 const DEFAULTS = {
   endpoint: "http://127.0.0.1:8765/v1/say",
-  launcher: "C:/Users/16073/Desktop/TTS语音服务/便携版TTS/启动.bat",
+  launcher: "C:/Users/16073/Desktop/AI技能/Skill/opencode-desktop/便携版TTS/启动.bat",
   voice: "zh-CN-XiaoyiNeural",
   speed: 1.0,
-  timeoutMs: 5000,
+  timeoutMs: 30000,
   debugLog: "",
-  portFile: "C:/Users/16073/Desktop/TTS语音服务/便携版TTS/port.txt",
+  portFile: "C:/Users/16073/Desktop/AI技能/Skill/opencode-desktop/便携版TTS/port.txt",
 }
 
 const QUOTE_RE = /「([^「」\n]+)」/g
@@ -34,6 +34,7 @@ const CLAIM_DIR = join(tmpdir(), "reply-tts-claims")
 const CLAIM_TTL_MS = 72 * 60 * 60 * 1000
 const MAX_PART_CHARS = 2400
 
+// 把任意字符串转成安全的文件名片段
 function safeName(key: string): string {
   return key.replace(/[^a-zA-Z0-9_.-]/g, "_")
 }
@@ -54,6 +55,7 @@ function speechStateFile(sessionID: string, messageID: string): string {
   return join(CLAIM_DIR, `${safeName(`${sessionID}_${messageID}`)}.speech.jsonl`)
 }
 
+// 读取某条消息已经朗读过的台词列表
 function readSpokenPieces(sessionID: string, messageID: string): string[] {
   if (!messageID) return []
   try {
@@ -75,6 +77,7 @@ function readSpokenPieces(sessionID: string, messageID: string): string[] {
   }
 }
 
+// 追加记录一条已朗读的台词，用于结尾补发时去重
 function appendSpokenPiece(sessionID: string, messageID: string, piece: string): void {
   if (!messageID) return
   try {
@@ -122,6 +125,7 @@ function splitSpeech(text: string, max: number): string[] {
   return parts.filter(Boolean)
 }
 
+// 从文本中提取所有「…」内的台词（空白折叠、去空）
 function extractPieces(text: string): string[] {
   const pieces: string[] = []
   const re = new RegExp(QUOTE_RE.source, "g")
@@ -133,15 +137,12 @@ function extractPieces(text: string): string[] {
   return pieces
 }
 
-// 旧版整段提取逻辑，保留备用（现在按句增量投递）
-// function extractSpeech(text: string): string {
-//   return extractPieces(text).join("\n")
-// }
-
+// 统一目录路径格式，便于比较事件位置和插件位置
 function normalizeDir(dir: unknown): string {
   return typeof dir === "string" ? dir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : ""
 }
 
+// 合并默认值和插件配置，并校验各字段取值范围
 function readOptions(raw: Record<string, unknown>) {
   const endpoint =
     typeof raw.endpoint === "string" && raw.endpoint.trim()
@@ -163,7 +164,9 @@ function readOptions(raw: Record<string, unknown>) {
 
 export default Plugin.define({
   id: "reply-tts",
+  // 插件入口：初始化配置、状态和事件订阅循环
   async setup(ctx) {
+    // 读取配置并初始化闭包内的运行状态
     const opts = readOptions((ctx.options ?? {}) as Record<string, unknown>)
     const controller = new AbortController()
     const lastPlayed = new Map<string, string>()
@@ -174,6 +177,7 @@ export default Plugin.define({
     let maxPartChars = MAX_PART_CHARS // 从 /health 读取服务端字数上限后再更新
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+    // 同时输出到控制台和可选的调试日志文件
     function log(line: string) {
       if (opts.debugLog) {
         try {
@@ -185,6 +189,7 @@ export default Plugin.define({
       console.log(`[reply-tts] ${line}`)
     }
 
+    // 请求指定地址的 /health，失败返回 null
     async function fetchHealthAt(base: string): Promise<{ subscribers: number; maxTextLength: number } | null> {
       try {
         const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1500) })
@@ -215,6 +220,7 @@ export default Plugin.define({
       }
     }
 
+    // 查询服务健康状态，当前地址无响应时按 port.txt 回退探测并切换地址
     async function fetchHealth(): Promise<{ subscribers: number; maxTextLength: number } | null> {
       let health = await fetchHealthAt(origin)
       if (health) return health
@@ -229,12 +235,14 @@ export default Plugin.define({
       return null
     }
 
+    // 根据服务端字数上限更新单段最大字数（留 100 字余量）
     function learnLimit(health: { maxTextLength: number } | null) {
       if (health && health.maxTextLength > 0) {
         maxPartChars = Math.max(200, health.maxTextLength - 100)
       }
     }
 
+    // 轮询等待至少一个朗读网页连上服务，超时或插件卸载返回 false
     async function waitSubscribers(ms: number): Promise<boolean> {
       const deadline = Date.now() + ms
       while (Date.now() < deadline) {
@@ -247,6 +255,7 @@ export default Plugin.define({
       return false
     }
 
+    // 确保 TTS 服务已启动且朗读网页已连接（必要时拉起启动脚本）
     async function doEnsureReady(): Promise<boolean> {
       let health = await fetchHealth()
       if (!health) {
@@ -273,14 +282,12 @@ export default Plugin.define({
         log("TTS 服务已启动")
       }
       learnLimit(health)
-      if (health.subscribers > 0) return true
-      // 朗读网页由桌面端 GUI 部分（gui.js）在 OpenCode 内置浏览器打开，这里等它连上
-      if (await waitSubscribers(8000)) return true
-      log("朗读网页未连接，跳过本轮朗读")
-      return false
+      // 服务端已改为本地播放（LocalPlayer），不再依赖朗读网页连接
+      return true
     }
 
     let ensuring: Promise<boolean> | null = null
+    // 合并并发的就绪检查，避免同时拉起多个服务进程
     function ensureReady(): Promise<boolean> {
       if (!ensuring) {
         ensuring = doEnsureReady().finally(() => {
@@ -290,6 +297,7 @@ export default Plugin.define({
       return ensuring
     }
 
+    // 把一段台词 POST 给服务，失败重试最多 3 次，返回是否投递成功
     async function deliver(speech: string, group: string, part: number): Promise<boolean> {
       for (let attempt = 0; attempt < 3; attempt++) {
         if (controller.signal.aborted) return false
@@ -301,9 +309,11 @@ export default Plugin.define({
             signal: AbortSignal.timeout(opts.timeoutMs),
           })
           if (res.ok) {
-            const data = (await res.json().catch(() => null)) as { delivered?: number } | null
+            const data = (await res.json().catch(() => null)) as { delivered?: number; local?: boolean } | null
             if (data && data.delivered === 0) {
-              log("网页未连接，台词已丢弃")
+              log("本地播放合成失败，台词已丢弃")
+            } else if (data?.local) {
+              log(`已投递 ${speech.length} 字（第 ${part + 1} 段）-> 本地播放`)
             } else {
               log(`已投递 ${speech.length} 字（第 ${part + 1} 段）-> ${data?.delivered ?? "?"} 个网页`)
             }
@@ -321,6 +331,16 @@ export default Plugin.define({
       return false
     }
 
+    // 确保服务就绪后，按顺序把多段台词投递给同一分组
+    async function speakPieces(pieces: string[], group: string, startPart: number): Promise<void> {
+      if (!(await ensureReady())) return
+      for (let i = 0; i < pieces.length; i++) {
+        const ok = await deliver(pieces[i], group, startPart + i)
+        if (!ok || controller.signal.aborted) break
+      }
+    }
+
+    // 读取会话上下文消息列表，兼容不同的返回结构
     async function readMessages(sessionID: string): Promise<Record<string, unknown>[]> {
       const rawMessages = (await ctx.session.context({ sessionID })) as any
       return Array.isArray(rawMessages)
@@ -333,6 +353,7 @@ export default Plugin.define({
     }
 
     const subagentCache = new Map<string, boolean>()
+    // 判断会话是否为子智能体会话（结果带缓存）
     async function isSubagent(sessionID: string): Promise<boolean> {
       const cached = subagentCache.get(sessionID)
       if (cached !== undefined) return cached
@@ -342,6 +363,7 @@ export default Plugin.define({
           ? sessionRaw
           : (sessionRaw?.data ?? sessionRaw?.info)
         const sub = !!sessionInfo?.parentID
+        if (subagentCache.size > 500) subagentCache.clear()
         subagentCache.set(sessionID, sub)
         return sub
       } catch {
@@ -349,8 +371,8 @@ export default Plugin.define({
       }
     }
 
-    // 同一轮用户消息里的多个 assistant 步骤共用同一个 group，网页端按顺序续播而不互相打断
     const groupCache = new Map<string, string>()
+    // 同一轮用户消息里的多个 assistant 步骤共用同一个 group，网页端按顺序续播而不互相打断
     async function turnGroup(sessionID: string, messageID: string, fallbackID: string): Promise<string> {
       const cacheKey = `${sessionID}_${messageID}`
       const cached = groupCache.get(cacheKey)
@@ -381,6 +403,7 @@ export default Plugin.define({
       return group
     }
 
+    // 读取会话最后一条 assistant 消息的 ID 和其中的台词
     async function readLastSpeech(sessionID: string): Promise<{ messageID: string; pieces: string[] }> {
       const messages = await readMessages(sessionID)
       let lastAssistant: Record<string, unknown> | undefined
@@ -406,8 +429,8 @@ export default Plugin.define({
       return { messageID: String(lastAssistant.id ?? ""), pieces: extractPieces(text) }
     }
 
-    // 同一会话的事件按到达顺序串行处理，避免即时投递和结尾补发抢跑
     const sessionChains = new Map<string, Promise<void>>()
+    // 同一会话的事件按到达顺序串行处理，避免即时投递和结尾补发抢跑
     function enqueue(sessionID: string, task: () => Promise<void>) {
       const prev = sessionChains.get(sessionID) ?? Promise.resolve()
       const next = prev.then(task, task).catch((err) => {
@@ -419,6 +442,7 @@ export default Plugin.define({
       })
     }
 
+    // 处理文本段结束事件：即时提取并投递该段新出现的台词
     async function handleTextEnded(event: any) {
       if (controller.signal.aborted) return
       try {
@@ -442,18 +466,15 @@ export default Plugin.define({
         const part = readSpokenPieces(sessionID, messageID).length
         for (const piece of fresh) appendSpokenPiece(sessionID, messageID, piece)
         log(`会话 ${sessionID} 消息 ${messageID} 文本段 ${ordinal} 即时提取到 ${fresh.length} 句`)
-        if (!(await ensureReady())) return
         const group = await turnGroup(sessionID, messageID, String(event?.id ?? ""))
-        for (let i = 0; i < fresh.length; i++) {
-          const ok = await deliver(fresh[i], group, part + i)
-          if (!ok || controller.signal.aborted) break
-        }
+        await speakPieces(fresh, group, part)
       } catch (err) {
         if (controller.signal.aborted) return
         log(`即时朗读处理失败: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
 
+    // 处理回复结束事件：补发尚未即时朗读的台词（按次数去重）
     async function handleDone(sessionID: string, eventID: string) {
       if (controller.signal.aborted) return
       try {
@@ -464,8 +485,8 @@ export default Plugin.define({
         }
 
         let { messageID, pieces } = await readLastSpeech(sessionID)
-        const stale = () => !pieces.length || (!!messageID && lastPlayed.get(sessionID) === messageID)
-        if (stale()) {
+        const stale = !pieces.length || (!!messageID && lastPlayed.get(sessionID) === messageID)
+        if (stale) {
           // 事件可能早于最终消息落盘，稍等后再读一次
           await new Promise((resolve) => setTimeout(resolve, 350))
           if (controller.signal.aborted) return
@@ -476,7 +497,10 @@ export default Plugin.define({
           log(`重复消息 ${messageID}，跳过`)
           return
         }
-        if (messageID) lastPlayed.set(sessionID, messageID)
+        if (messageID) {
+          if (lastPlayed.size > 500) lastPlayed.clear()
+          lastPlayed.set(sessionID, messageID)
+        }
         if (messageID && !claimOnce(`${sessionID}_${messageID}`)) {
           log(`消息 ${messageID} 已被其他插件实例处理，跳过重复投递`)
           return
@@ -504,12 +528,8 @@ export default Plugin.define({
         const speech = remaining.join("\n")
         const parts = splitSpeech(speech, maxPartChars)
         log(`会话 ${sessionID} 消息 ${messageID} 补发未读 ${speech.length} 字（${parts.length} 段）`)
-        if (!(await ensureReady())) return
         const group = await turnGroup(sessionID, messageID, eventID)
-        for (let i = 0; i < parts.length; i++) {
-          const ok = await deliver(parts[i], group, spoken.length + i)
-          if (!ok || controller.signal.aborted) break
-        }
+        await speakPieces(parts, group, spoken.length)
       } catch (err) {
         if (controller.signal.aborted) return
         const message = err instanceof Error ? err.message : String(err)

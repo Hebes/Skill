@@ -74,22 +74,34 @@
 
   const ENDERS = '。！？!?；;…\n';
   const CLOSERS = '”’」』）)》】"\'';
+  const SPEAKABLE_RE = /[\p{L}\p{N}]/u; // 至少含一个可朗读的字母/数字/汉字
 
   function splitSentences(line) {
     const out = [];
     let start = 0;
+    let carry = ''; // 纯标点片段先存着，并入下一句；整行纯标点则丢弃
+    const push = (piece) => {
+      if (!piece) return;
+      if (SPEAKABLE_RE.test(piece)) {
+        out.push(carry + piece);
+        carry = '';
+      } else {
+        carry += piece;
+      }
+    };
     for (let i = 0; i < line.length; i++) {
       if (ENDERS.includes(line[i])) {
         let j = i + 1;
         while (j < line.length && (ENDERS.includes(line[j]) || CLOSERS.includes(line[j]))) j++;
-        const piece = line.slice(start, j).trim();
-        if (piece) out.push(piece);
+        push(line.slice(start, j).trim());
         start = j;
         i = j - 1;
       }
     }
-    const tail = line.slice(start).trim();
-    if (tail) out.push(tail);
+    push(line.slice(start).trim());
+    if (carry) {
+      if (out.length) out[out.length - 1] += carry;
+    }
     return out;
   }
 
